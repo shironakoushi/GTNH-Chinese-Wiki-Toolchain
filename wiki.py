@@ -52,7 +52,7 @@ WIKITEXT_DIR = os.path.join(os.path.dirname(__file__), "wikitext")
 
 jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-_logged_in = False
+_login_credentials = None
 
 
 def _split_namespace(title: str):
@@ -251,7 +251,8 @@ def _post(params: dict) -> dict:
 
 
 def login(username: str, password: str) -> bool:
-    global _logged_in
+    global _login_credentials
+    _login_credentials = None
     r = _get({"action": "query", "meta": "tokens", "type": "login", "format": "json"})
     login_token = r["query"]["tokens"]["logintoken"]
     r = _post(
@@ -263,11 +264,11 @@ def login(username: str, password: str) -> bool:
             "lgtoken": login_token,
         }
     )
-    _logged_in = r["login"]["result"] == "Success"
-    if not _logged_in:
+    if r["login"]["result"] != "Success":
         raise RuntimeError(
             f"登录失败: {r['login'].get('reason', r['login']['result'])}"
         )
+    _login_credentials = (BASE, opener, r["login"]["lgusername"], password)
     print(f"已登录: {r['login']['lgusername']}")
     return True
 
@@ -275,6 +276,62 @@ def login(username: str, password: str) -> bool:
 def get_csrf() -> str:
     r = _get({"action": "query", "meta": "tokens", "format": "json"})
     return r["query"]["tokens"]["csrftoken"]
+
+
+def _session_credentials():
+    """登录凭据仅用于原站点和原 Cookie 会话。"""
+    if _login_credentials is None:
+        return None
+    site, session, username, password = _login_credentials
+    if site != BASE or session is not opener:
+        return None
+    return username, password
+
+
+class ReauthenticationError(RuntimeError):
+    """当前会话无法继续编辑，需要重新验证身份。"""
+
+
+def _auth_request(**params) -> dict:
+    result = _post({**params, "format": "json", "formatversion": 2})
+    if "error" in result:
+        raise ReauthenticationError(result["error"]["info"])
+    return result
+
+
+def _reauthenticate(operation: str, username: str, password: str) -> None:
+    """向 AuthManager 查询本次验证的表单，并在原会话中提交。"""
+    if urllib.parse.urlsplit(BASE).scheme != "https":
+        raise ReauthenticationError("再认证需要 HTTPS")
+
+    query = _auth_request(
+        action="query",
+        assertuser=username,
+        meta="tokens|authmanagerinfo",
+        type="login",
+        amirequestsfor="login",
+        amireauthenticate=operation,
+    )["query"]
+
+    # AuthManager 通过隐藏字段传递本次验证的凭据（如 elevatedSecurityToken）。
+    hidden = {
+        name: field["value"]
+        for request in query["authmanagerinfo"]["requests"]
+        for name, field in request["fields"].items()
+        if field["type"] == "hidden"
+    }
+    auth = _auth_request(
+        action="clientlogin",
+        assertuser=username,
+        username=username,
+        password=password,
+        loginreauthenticate=operation,
+        logintoken=query["tokens"]["logintoken"],
+        loginreturnurl=urllib.parse.urljoin(BASE, "./"),
+        **hidden,
+    )["clientlogin"]
+    if auth["status"] != "PASS":
+        raise ReauthenticationError(f"再认证失败: {auth.get('messagecode', auth['status'])}")
 
 
 # ── 读取 ───────────────────────────────────────────────────
@@ -386,25 +443,67 @@ def get_category_members(category: str, limit: int = 500) -> list[str]:
 # ── 写入 ───────────────────────────────────────────────────
 
 
+_SITE_EDIT = "editsitejscss"
+
+
+def _post_edit(request: dict) -> dict:
+    result = _post(request)
+    errors = result.get("errors", [])
+    for error in errors:
+        if (
+            error["code"] == "reauthenticate"
+            and error.get("data", {}).get("operation") == _SITE_EDIT
+        ):
+            raise ReauthenticationError(error["text"])
+    if errors:
+        raise RuntimeError("编辑失败: " + "；".join(error["text"] for error in errors))
+    return result
+
+
+def submit_edit(params: dict, *, credentials: tuple[str, str] = None) -> dict:
+    """提交编辑并返回完整响应。外部 Cookie 会话可显式提供再认证账号和密码。"""
+    if credentials is None:
+        credentials = _session_credentials()
+
+    # 默认错误格式只返回第一条，页面保护提示可能遮住后面的再认证要求。
+    request = {
+        **params,
+        "action": "edit",
+        "format": "json",
+        "formatversion": 2,
+        "errorformat": "plaintext",
+    }
+    if credentials:
+        username, password = credentials
+        if "assertuser" in request and request["assertuser"] != username:
+            raise ReauthenticationError("编辑账号和再认证账号不一致")
+        request["assertuser"] = username
+    if "token" not in request:
+        request["token"] = get_csrf()
+
+    try:
+        return _post_edit(request)
+    except ReauthenticationError:
+        if not credentials:
+            raise
+        _reauthenticate(_SITE_EDIT, username, password)
+
+    return _post_edit({**request, "token": get_csrf()})
+
+
 def edit_page(title: str, text: str, summary: str = "", minor: bool = False,
               bot: bool = False) -> dict:
     """编辑或创建页面"""
-    csrf = get_csrf()
     params = {
-        "action": "edit",
-        "format": "json",
         "title": title,
         "text": text,
         "summary": summary,
-        "token": csrf,
     }
     if minor:
         params["minor"] = "1"
     if bot:
         params["bot"] = "1"
-    r = _post(params)
-    if "error" in r:
-        raise RuntimeError(f"编辑失败: {r['error']['info']}")
+    r = submit_edit(params)
     edit = r["edit"]
     if "nochange" in edit:
         print(f"无变化: {title}")
@@ -489,13 +588,19 @@ def batch_upload_dir(directory: str = None, summary: str = "") -> list[str]:
     if not files:
         print(f"目录下没有可上传的页面文件: {directory}")
         return []
+    return _upload_pages(files, summary, directory)
+
+
+def _upload_pages(files: list[str], summary: str, directory: str = None) -> list[str]:
     ok = []
     for i, path in enumerate(files, 1):
-        rel_path = os.path.relpath(path, directory)
-        print(f"[{i}/{len(files)}] 上传: {rel_path}")
+        label = os.path.relpath(path, directory) if directory else path
+        print(f"[{i}/{len(files)}] 上传: {label}")
         try:
             upload_file(path, summary)
             ok.append(path)
+        except ReauthenticationError:
+            raise
         except Exception as e:
             print(f"  失败: {e}")
     return ok
@@ -710,24 +815,13 @@ def _cmd_push(args):
         if not ns.path:
             print("错误：请指定至少一个文件路径")
             return
-        for filepath in ns.path:
-            print(f"上传: {filepath}")
-            try:
-                upload_file(filepath, ns.summary)
-            except Exception as e:
-                print(f"  失败: {e}")
+        _upload_pages(ns.path, ns.summary)
     else:
         if not ns.path:
             print("错误：请指定至少一个页面标题，或使用 -d 推送目录")
             return
-        for title in ns.path:
-            rel_path = _title_to_storage_relpath(title)
-            filepath = os.path.join(WIKITEXT_DIR, rel_path)
-            print(f"上传: {title} ({rel_path})")
-            try:
-                upload_file(filepath, ns.summary)
-            except Exception as e:
-                print(f"  失败: {e}")
+        files = [os.path.join(WIKITEXT_DIR, _title_to_storage_relpath(title)) for title in ns.path]
+        _upload_pages(files, ns.summary, WIKITEXT_DIR)
 
 
 if __name__ == "__main__":
@@ -760,4 +854,7 @@ if __name__ == "__main__":
         )
         sys.exit(0)
 
-    commands[sys.argv[1]](sys.argv[2:])
+    try:
+        commands[sys.argv[1]](sys.argv[2:])
+    except ReauthenticationError as exc:
+        sys.exit(str(exc))
